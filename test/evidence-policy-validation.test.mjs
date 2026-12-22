@@ -35,3 +35,14 @@ test('selectRoutingPreference skips null entries when checking avoid rules', () 
   assert.equal(selectRoutingPreference({ preferences, taskType: 'evaluation', cli: 'codex',
     externalModels: [{ cli: 'claude', id: 'strong-v1', efforts: ['high'] }], policy, now })?.kind, 'external');
 });
+
+test('loadEvidencePolicy rejects a policy file that is JSON null with the schema error', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'jev-policy-'));
+  try {
+    const path = join(dir, 'policy.json');
+    writeFileSync(path, 'null');
+    assert.throws(() => loadEvidencePolicy(path), /Unsupported evidence policy schema/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

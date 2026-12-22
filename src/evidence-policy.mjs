@@ -65,7 +65,9 @@ export function selectRoutingPreference({ preferences = [], taskType, cli, exter
 export function loadEvidencePolicy(path) {
   if (!path) return { schemaVersion: 1, rules: [] };
   const policy = JSON.parse(readFileSync(path, 'utf8'));
-  if (policy.schemaVersion !== 1 || !Array.isArray(policy.rules)) throw new Error('Unsupported evidence policy schema');
+  // A policy file is reviewed as a whole, so a malformed one is rejected as a whole, never partly applied.
+  // The null guards in selectEvidence and selectRoutingPreference only protect callers that pass a policy object directly.
+  if (policy?.schemaVersion !== 1 || !Array.isArray(policy.rules)) throw new Error('Unsupported evidence policy schema');
   const invalidIndex = policy.rules.findIndex(rule => rule === null || typeof rule !== 'object' || Array.isArray(rule));
   if (invalidIndex !== -1) throw new Error(`Invalid evidence policy rule at index ${invalidIndex}: expected an object`);
   return policy;
