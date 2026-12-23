@@ -363,15 +363,30 @@ One Jev call per fresh user turn selects a shared abstract tier:
 
 `src/policy.mjs` then applies these rules:
 
-- explicit requests such as `use opus`, `use luna`, or `use strong` win;
+- clear requests such as `use opus`, `use luna`, or `use strong` win;
+- the tier words `fast`, `balanced` and `strong` are requests only when nothing else follows them but `model`, `tier`,
+  `mode` or words about this turn: `use strong` and `use strong for this one` are, `use strong for emphasis` is not.
+  `long` is also a type name and its tier bills extra usage, so ask for it as `use long model`, `use fable` or
+  `use astra`;
+- a negated, conditional or otherwise doubtful one (`don't use opus`, `use opus if the tests fail`) is not a request: Jev
+  picks the model as usual. Model names in quoted text, code and file names are not requests either;
 - failure, timeout, or an unrecognised Jev answer keeps the current model;
-- low confidence never downgrades and caps upgrades at the balanced tier;
+- low confidence, or none, never downgrades and caps upgrades at the balanced tier; only when your account offers no
+  model in that range does it take the nearest one outside it;
 - large conversations refuse downgrades that would waste more prompt-cache work than they save;
 - unavailable tiers step upward rather than silently choosing a weaker model;
 - the long tier is disabled unless `JEV_ALLOW_FABLE=1`.
 
-Tool-loop continuations keep the tier chosen at the start of the turn. Main conversations and
+Tool-loop continuations keep the tier chosen at the start of the turn. In Claude Code, a model your account's list no
+longer offers is replaced: then the same tier's current model, or the nearest tier's, takes over and the reply says so. If
+the list has Claude models but none Jev may use, the request is held with an error instead of being sent. Codex and Antigravity
+hold a request whose model left the list while Jev was choosing. Main conversations and
 sub-agents are pinned separately. Routing is fail-open: Jev failure never blocks the CLI.
+
+With the task runtime enabled, a prompt that names a model, even in a negated or doubtful way, stays in this CLI instead of
+being handed off to another one. A task you ask not to hand off (`do not delegate this`, `do not send this to Codex`,
+`keep this here`) stays until you start a new task. A model that validated
+evidence excludes is held, unless you clearly asked for it.
 
 ## Configuration
 

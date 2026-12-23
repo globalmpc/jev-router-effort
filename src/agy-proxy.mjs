@@ -7,7 +7,7 @@ import { availableTiers, shouldUseExactModel } from "./config.mjs";
 import { askJev, warmJev } from "./router.mjs";
 import { shouldDescribeImages } from "./image-describe.mjs";
 import { decide } from "./policy.mjs";
-import { checkpointWarning, createTaskRuntime, sendRoutingHold } from "./task-runtime.mjs";
+import { RoutingHoldError, checkpointWarning, createTaskRuntime, sendRoutingHold } from "./task-runtime.mjs";
 import { log, writeDump } from "./log.mjs";
 import { writeDecision, writeStatus } from "./status.mjs";
 import { rejectForeign } from "./local-guard.mjs";
@@ -405,6 +405,7 @@ export async function startAgyProxy({
   if (route === askJev) warmJev();
   const tasks = createTaskRuntime({ cli: "antigravity", route, cwd, workspaceError, config: runtimeConfig ?? (route !== askJev ? { enabled: false } : undefined) });
   const states = new Map();
+  const ran = new Map(); // the model each conversation last ran on, also one the user picked
   // Per conversation: path -> {mtimeMs, size, mimeType, data}, so every later request in it
   // re-attaches the same bytes without describing them again. Kept in least-recently-used
   // order; whole conversations are evicted once the cached base64 exceeds `imageBudgetBytes`.
@@ -433,6 +434,7 @@ export async function startAgyProxy({
   const basePath = base.pathname.replace(/\/$/, "");
   const transport = base.protocol === "http:" ? http : https;
 
+  const isOffered = (id) => agyModels(catalog).some((model) => model.id === id);
   const choose = async (body, key, headers, images) => {
     const candidates = agyModels(catalog).filter((model) => availableTiers().includes(model.tier));
     const fallback = candidates.some((model) => model.id === catalog?.defaultAgentModelId)
@@ -448,7 +450,8 @@ export async function startAgyProxy({
     let jevPrompt = prompt;
     let imageMs = null;
     // Pasted paths say nothing about the task, so they do not count toward the text length.
-    const ownText = imageMentions(prompt).reduce((text, { raw }) => text.split(raw).join(""), prompt);
+    const withoutPaths = (text) => imageMentions(text).reduce((rest, { raw }) => rest.split(raw).join(""), text);
+    const ownText = withoutPaths(prompt);
     if (images.length && !shouldDescribeImages(ownText)) {
       jevPrompt = agyPromptWithImages(prompt, images, null);
     } else if (images.length) {
@@ -460,11 +463,11 @@ export async function startAgyProxy({
       imageMs = Date.now() - started;
       jevPrompt = agyPromptWithImages(prompt, images, descriptions);
     }
-    const jev = await tasks.route({ prompt: jevPrompt, current: currentModel, contextTokens, models: candidates,
-      taskKey: key, taskHistory: (body.request?.contents ?? []).filter(c => c.role === "user").map(userRequestOf).filter(Boolean) });
+    const jev = await tasks.route({ prompt: jevPrompt, userPrompt: ownText, current: currentModel, lastModel: ran.get(key), contextTokens, models: candidates,
+      taskKey: key, taskHistory: (body.request?.contents ?? []).filter(c => c.role === "user").map(userRequestOf).filter(Boolean).map(withoutPaths) });
     const chosen = candidates.find((model) => model.id === jev?.choice);
     const decision = decide({
-      prompt,
+      prompt: ownText,
       jev: jev && { ...jev, choice: chosen?.tier },
       current,
       available: [...new Set(candidates.map((model) => model.tier))],
@@ -475,6 +478,10 @@ export async function startAgyProxy({
       : decision.tier === current
         ? currentModel
         : candidates.find((candidate) => candidate.tier === decision.tier)?.id ?? currentModel;
+    // The catalog may have changed while Jev was answering.
+    if (!isOffered(model)) throw new RoutingHoldError(`Your account's model list no longer offers ${model}. Send the prompt again, or pick a model with /model.`);
+    // Before anything is saved: a held model must not become the one the next turn starts from.
+    tasks.assertModel({ taskKey: key, model, tier: agyTierOf(model) });
     states.set(key, { model });
     const routing = {
       prompt,
@@ -521,7 +528,7 @@ export async function startAgyProxy({
             let model;
             const state = states.get(key);
             try {
-              if (state?.failedPrompt && state.failedPrompt === prompt) {
+              if (state?.failedPrompt && state.failedPrompt === prompt && isOffered(state.model)) {
                 // AGY's retry after an upstream error: keep the turn's model, skip Jev, and let
                 // the real upstream status through so AGY can show its own error.
                 model = state.model;
@@ -537,11 +544,19 @@ export async function startAgyProxy({
               log(`agy routing failed: ${err.message}`);
               model = states.get(key)?.model ?? catalog?.defaultAgentModelId;
             }
-            if (!model) throw new Error("AGY model catalog is not loaded yet; select a model with /model");
+            if (!model) {
+              throw new Error(catalog
+                ? "no supported model in this AGY account's catalog (Jev Router routes Gemini 3.8 Flash and Gemini 4 Argon only); select a model with /model"
+                : "AGY model catalog is not loaded yet; select a model with /model");
+            }
             applyAgyModel(body, model, catalog?.models?.[model]);
-            tasks.assertModel({ taskKey: key, model });
+            tasks.assertModel({ taskKey: key, model, tier: agyTierOf(model) });
+            // A model chosen after a restart, or for one that left the catalog, stays for the rest of the turn.
+            states.set(key, { ...states.get(key), model });
+            ran.set(key, model);
           } else if (prompt) {
             writeStatus(statusId, { manual: true, model: body.model, at: Date.now() });
+            ran.set(agyConversationKey(body), body.model);
           }
           // After routing, so Jev's context size never counts the base64.
           bare = Buffer.from(JSON.stringify(body));

@@ -12,13 +12,14 @@ const wrapped = (label, value) => {
 };
 
 const decision = (reason = "") => {
+  if (reason.includes("+unavailable")) return "nearest runnable tier";
   if (reason.includes("override")) return "prompt override";
   if (reason.includes("evidence")) return "validated task evidence";
   if (reason.includes("jev-unavailable")) return "Jev unavailable; held";
   if (reason.includes("low-confidence-no-downgrade")) return "low confidence; held";
   if (reason.includes("low-confidence-capped")) return "low confidence; capped";
   if (reason.includes("cache-rebuild")) return "cache rebuild avoided";
-  if (reason.includes("unavailable")) return "nearest available tier";
+  if (reason.includes("catalog-updated")) return "model list changed";
   return "Jev recommendation";
 };
 

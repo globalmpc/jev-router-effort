@@ -4,10 +4,10 @@ import { createHash, randomUUID } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { availableTiers, shouldUseExactModel } from "./config.mjs";
+import { availableTiers, EXPLAIN_REQUEST, shouldUseExactModel } from "./config.mjs";
 import { askJev, warmJev } from "./router.mjs";
 import { decide } from "./policy.mjs";
-import { checkpointWarning, createTaskRuntime, sendRoutingHold } from "./task-runtime.mjs";
+import { RoutingHoldError, checkpointWarning, createTaskRuntime, sendRoutingHold } from "./task-runtime.mjs";
 import { createCapabilityRuntime } from "./capability-runtime.mjs";
 import { log, writeDump } from "./log.mjs";
 import { writeDecision, writeStatus } from "./status.mjs";
@@ -463,6 +463,7 @@ export async function startCodexProxy({
   if (route === askJev) warmJev();
   const tasks = createTaskRuntime({ cli: "codex", route, cwd, workspaceError, checkpoint, handoff, config: runtimeConfig ?? (route !== askJev ? { enabled: false } : undefined) });
   const states = new Map();
+  const ran = new Map(); // the model each conversation last ran on, also one the user picked
   const models = new Map();
   const capabilities = createCapabilityRuntime({ cli: "codex", config: tasks.config, cwd });
   // The token Codex starts with, so a session that stays idle past a refresh is still recognised.
@@ -510,7 +511,8 @@ export async function startCodexProxy({
             }
             const key = codexConversationKey(body);
             tasks.assertLocal(key);
-            const candidates = codexModels(models).filter((model) =>
+            // Read when called: the catalog may change while Jev is answering.
+            const eligible = () => codexModels(models).filter((model) =>
               availableTiers().includes(model.tier) &&
               (!ultrafast || serviceTierIdsOf(models.get(model.id)).has(ULTRAFAST)) &&
               // Keep the CLI's wire format: Lite bodies cannot safely be sent
@@ -518,6 +520,7 @@ export async function startCodexProxy({
               (req.headers["x-openai-internal-codex-responses-lite"] === undefined ||
                 models.get(model.id)?.use_responses_lite === true),
             );
+            const candidates = eligible();
             const available = [...new Set(candidates.map((model) => model.tier))];
             if (!candidates.length) throw new Error(ultrafast
               ? "No compatible account models support Ultrafast; select Jev Router for standard speed"
@@ -527,7 +530,7 @@ export async function startCodexProxy({
               ? previousModel : modelForTier(candidates, "opus");
             const current = codexTierOf(currentModel) ?? "opus";
             const prompt = codexNewTurnPrompt(body);
-            const explaining = prompt?.includes("<jev-explain>") || /^\$jev-explain\b/i.test(prompt ?? "");
+            const explaining = EXPLAIN_REQUEST.test(prompt ?? "") || /^\$jev-explain\b/i.test(prompt ?? "");
             let tier = current;
             let model = currentModel;
             const requestedEffort = body.reasoning?.effort ?? CODEX_AUTO_EFFORT;
@@ -552,8 +555,10 @@ export async function startCodexProxy({
                 localContext: codexHandoffContext(body),
                 manualEffort: effortMode === "manual" ? requestedEffort : null,
                 prompt: withImageDescriptions(prompt, images.length, descriptions),
+                userPrompt: prompt,
                 current: currentModel,
                 currentEffort: effort,
+                lastModel: ran.get(key),
                 contextTokens,
                 models: candidates,
                 efforts: effortMode === CODEX_AUTO_EFFORT ? efforts : [],
@@ -573,12 +578,18 @@ export async function startCodexProxy({
                   : tier === current
                     ? currentModel
                     : modelForTier(candidates, tier);
-              const selected = candidates.find((candidate) => candidate.id === model);
+              const selected = eligible().find((candidate) => candidate.id === model);
+              const levels = candidates.find((candidate) => candidate.id === model).efforts;
+              // Evidence covers a model at one effort, so it does not carry over to another one, whoever picked the effort.
+              const evidenceEffortGone = jev?.evidence?.enforced && levels.includes(jev.effort) && !selected?.efforts.includes(jev.effort);
+              if (!selected || evidenceEffortGone) throw new RoutingHoldError(`Your account's model list no longer offers ${model}${evidenceEffortGone ? ` at ${jev.effort} effort` : ""} for this request. Send the prompt again, or pick a model with /model.`);
               effort = effortForModel(
                 selected,
                 effortMode === CODEX_AUTO_EFFORT ? jev?.effort : requestedEffort,
                 effort,
               );
+              // Before anything is saved: a held model must not become the one the next turn starts from, nor its skill.
+              tasks.assertModel({ taskKey: key, model, tier: codexTierOf(model), effort: effort ?? (effortMode === CODEX_AUTO_EFFORT ? null : requestedEffort) });
               states.set(key, { tier, model, effort, effortMode });
               const capabilityResult = capabilities?.finalize(capability, { jev, taskId: tasks.taskIdFor(key), taskType: jev?.taskContext?.taskType ?? null,
                 model, effort, effortMode, modelReason: decision.reason, manualModel: false }) ?? { notice: "" };
@@ -606,7 +617,7 @@ export async function startCodexProxy({
             // "auto" is a Jev-only level; upstream rejects it. Resolve it even when
             // this request skipped routing (no new-turn prompt, no saved state).
             if (!effort && effortMode === CODEX_AUTO_EFFORT) {
-              effort = effortForModel(candidates.find((candidate) => candidate.id === model), null, null);
+              effort = effortForModel(eligible().find((candidate) => candidate.id === model), null, null);
             }
             if (effort) {
               body.reasoning ??= {};
@@ -616,7 +627,10 @@ export async function startCodexProxy({
             }
             capabilities?.inject(body, key);
             applyCodexTier(body, tier, models, model);
-            tasks.assertModel({ taskKey: key, model, effort });
+            tasks.assertModel({ taskKey: key, model, tier: codexTierOf(model), effort: body.reasoning?.effort ?? null });
+            // A model chosen after a restart, or for one that left the catalog, stays for the rest of the turn.
+            if (states.get(key)?.model !== model) states.set(key, { ...states.get(key), tier, model, effort: body.reasoning?.effort ?? null, effortMode });
+            ran.set(key, model);
           } else {
             // jev-codex defaults model_reasoning_effort to "auto", and chat pickers keep
             // that effort after switching to a concrete model. Upstream rejects it.
@@ -624,8 +638,11 @@ export async function startCodexProxy({
               applyCodexTier(body, null, models, body.model);
             }
             const prompt = codexNewTurnPrompt(body);
-            const explaining = prompt?.includes("<jev-explain>") || /^\$jev-explain\b/i.test(prompt ?? "");
-            if (prompt && !explaining) writeStatus(statusId, { manual: true, at: Date.now() });
+            const explaining = EXPLAIN_REQUEST.test(prompt ?? "") || /^\$jev-explain\b/i.test(prompt ?? "");
+            if (prompt && !explaining) {
+              writeStatus(statusId, { manual: true, at: Date.now() });
+              ran.set(codexConversationKey(body), body.model);
+            }
           }
           out = Buffer.from(JSON.stringify(body));
         } catch (err) {
