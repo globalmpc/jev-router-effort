@@ -227,3 +227,22 @@ test("the GLM note cannot carry terminal escapes from a checkpoint error", () =>
   assert.doesNotMatch(command, /[\\\x00-\x1f\x7f-\x9f]/);
   assert.match(command, /^echo '[^']*hidden'$/);
 });
+
+test("with thinking off no effort is shown, checked or sent, even when the client sends one", async () => {
+  const upstream = await fakeUpstream();
+  let decided = null;
+  const proxy = await startGlmProxy({ upstream: upstream.url, route: jev("glm-5.3", "max"), onDecision: (routing) => { decided = routing; } });
+  try {
+    const messages = [{ role: "user", content: "design the schema" }];
+    const off = { model: "glm-4.6", stream: true, thinking: { type: "disabled" }, reasoning_effort: "high" };
+    const call = toolCallOf((await post(proxy.port, { ...off, messages })).text);
+    assert.equal(decided.effort, null);
+    assert.doesNotMatch(call.arguments, /effort/);
+    await post(proxy.port, { ...off, messages: noteReply(messages, call, "[Jev] routed this turn to glm-5.3.\n") });
+    assert.equal(upstream.seen[0].body.model, "glm-5.3");
+    assert.equal("reasoning_effort" in upstream.seen[0].body, false);
+  } finally {
+    proxy.close();
+    upstream.close();
+  }
+});

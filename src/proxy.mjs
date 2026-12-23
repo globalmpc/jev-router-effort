@@ -12,10 +12,11 @@ import {
   tierSpec,
   isAuto,
   shouldUseExactModel,
+  EXPLAIN_REQUEST,
 } from "./config.mjs";
 import { askJev, warmJev } from "./router.mjs";
-import { decide } from "./policy.mjs";
-import { checkpointWarning, createTaskRuntime, sendRoutingHold } from "./task-runtime.mjs";
+import { clampToAvailable, decide } from "./policy.mjs";
+import { checkpointWarning, createTaskRuntime, RoutingHoldError, sendRoutingHold } from "./task-runtime.mjs";
 import { createCapabilityRuntime } from "./capability-runtime.mjs";
 import { log, writeDump } from "./log.mjs";
 import { writeDecision, writeStatus } from "./status.mjs";
@@ -258,6 +259,49 @@ export function claudeModels(catalog = []) {
 
 const modelForTier = (models, tier) => models.find((model) => model.tier === tier)?.id ?? idOf(tier);
 
+// The tier itself when the account has it, else the nearest one it can run, never paid Fable (see clampToAvailable).
+// With none of those the tier is returned as is, and the check before sending holds the request.
+const nearestTier = (tier, available) => clampToAvailable(tier, available) ?? tier;
+
+/**
+ * The account's Claude models, read from the `/v1/models` responses that pass through the proxy. The API pages its
+ * list: a model on any page can be used at once, but only a listing read to its last page shows what the account
+ * lacks. A complete listing with no Claude model in it (some gateways send one) says nothing.
+ */
+export function createCatalog() {
+  let models = [];
+  let complete = false; // `models` is everything the account has
+  let listing = null; // the pages read so far, and the id the next page must start after
+  const merge = (first, second) => [...first, ...second.filter((model) => !first.some(({ id }) => id === model.id))];
+  return {
+    /** The models to choose from: the static ids stand in for tiers no page has shown yet. */
+    candidates() {
+      const seen = claudeModels(models);
+      return complete ? seen : merge(seen, claudeModels().filter(({ tier }) => !seen.some((model) => model.tier === tier)));
+    },
+    lacks: (id) => complete && !models.some((model) => model.id === id),
+    read(url, status, text) {
+      if (status !== 200) return;
+      const page = JSON.parse(text);
+      if (!Array.isArray(page?.data)) return;
+      const query = new URL(url, "http://localhost").searchParams;
+      const after = query.get("after_id");
+      if (after === null) listing = query.has("before_id") ? null : { models: [], claude: false };
+      else if (listing?.next !== after) listing = null; // not the page that follows the last one read
+      if (!listing) return;
+      listing.models = merge(listing.models, page.data.filter((model) => tierOf(model?.id)));
+      listing.claude ||= page.data.some((model) => /^claude-/i.test(model?.id));
+      listing.next = page.last_id ?? page.data.at(-1)?.id;
+      if (page.has_more === true) {
+        models = merge(listing.models, models);
+        return;
+      }
+      if (listing.claude) [models, complete] = [listing.models, true];
+      listing = null;
+    },
+  };
+}
+
 /**
  * Identifies the conversation a request belongs to. Claude Code runs sub-agents through the
  * same endpoint, so a single pinned model would let a sub-agent's choice leak into the main
@@ -324,7 +368,7 @@ export async function startProxy({
   // Tier routed for each conversation's turn in flight, reused by its follow-up requests and
   // by the cache-rebuild guard, which needs to know what the prompt cache was built on.
   const convos = new Map();
-  const catalog = new Map();
+  const catalog = createCatalog();
   const stateFor = (key) => {
     let s = convos.get(key);
     if (!s) {
@@ -367,30 +411,48 @@ export async function startProxy({
             // calls carry no tools and must not flip the status line to manual mid-session.
             if (Array.isArray(body.tools)) {
               writeStatus(sessionOf(body), { manual: true, at: Date.now() });
+              stateFor(conversationKey(body)).ran = body.model;
             }
           } else {
             const key = conversationKey(body);
             tasks.assertLocal(key);
             const state = stateFor(key);
             routingState = state;
-            // What the prompt cache was built on, which is what a downgrade would discard.
-            const current = state.tier ?? "opus";
-            const prompt = newTurnPrompt(body);
-            const explaining = prompt?.includes("<jev-explain>");
+            const models = catalog.candidates().filter((model) =>
+              availableTiers().includes(model.tier),
+            );
+            const available = [...new Set(models.map((model) => model.tier))];
             let fresh = null;
+            // This request's choice. It becomes the conversation's only after the checks below pass, so a held
+            // replacement is tried, and reported, again on the next request.
+            let { tier: chosenTier, model: chosenModel, effort } = state;
+            // A model picked before the account's catalog arrived may not be in it. Replace it with the
+            // catalog's model for the same tier, or for the nearest tier the account has, and report the change.
+            if (chosenModel && catalog.lacks(chosenModel)) {
+              chosenTier = nearestTier(state.tier, available);
+              chosenModel = modelForTier(models, chosenTier);
+              effort = claudeEffort(chosenTier, null, effort ?? body.output_config?.effort);
+              fresh = { ...state.decision, model: chosenModel, effort, confidence: null, effortConfidence: null, evidence: null, reason: "catalog-updated" };
+            }
+            // What the prompt cache was built on, which is what a downgrade would discard. A conversation
+            // not routed yet starts on Opus, or on the nearest tier the account has, so even a turn with no
+            // new prompt never asks for a model the account cannot run.
+            const current = chosenTier ?? nearestTier("opus", available);
+            // Read when called: the list may change while Jev is answering.
+            const assertOffered = (model) => {
+              if (!catalog.lacks(model)) return;
+              throw new RoutingHoldError(`Your account's model list does not offer ${model}, and Jev has no other model it may use for this request. Send the prompt again, or pick a model with /model.`);
+            };
+            const prompt = newTurnPrompt(body);
+            const explaining = EXPLAIN_REQUEST.test(prompt ?? "");
             if (prompt && !explaining) {
-              const models = claudeModels([...catalog.values()]).filter((model) =>
-                availableTiers().includes(model.tier),
-              );
-              const available = [...new Set(models.map((model) => model.tier))];
-              const currentModel = state.model ?? modelForTier(models, current);
+              const currentModel = chosenModel ?? modelForTier(models, current);
               const contextTokens = Math.round(JSON.stringify(body.messages).length / 4);
               const images = turnImages(body);
-              const descriptions = images.length && shouldDescribeImages(prompt)
-                ? await describe({
-                    images, headers: req.headers, upstreamURL, deadlineMs: describeDeadlineMs,
-                    model: modelForTier(claudeModels([...catalog.values()]), "haiku"),
-                  })
+              // The cheapest tier describes images. An account known to lack it gets no description, not a request it cannot serve.
+              const describer = modelForTier(catalog.candidates(), "haiku");
+              const descriptions = images.length && shouldDescribeImages(prompt) && !catalog.lacks(describer)
+                ? await describe({ images, headers: req.headers, upstreamURL, deadlineMs: describeDeadlineMs, model: describer })
                 : null;
               // Trailing system entries are dropped from the count: Claude Code resends a 400'd first
               // request with them folded into the user turn, and that must still count as a retry.
@@ -399,8 +461,11 @@ export async function startProxy({
               const jev = await tasks.route({
                 taskKey: key,
                 taskHistory: body.messages.filter(m => m.role === "user").map(m => newTurnPrompt({ ...body, messages: [m] })).filter(Boolean),
-                prompt: withImageDescriptions(prompt, images.length, descriptions), current: currentModel, currentEffort: state.effort ?? body.output_config?.effort,
-                contextTokens, models, efforts: CLAUDE_EFFORTS,
+                prompt: withImageDescriptions(prompt, images.length, descriptions), current: currentModel, currentEffort: effort ?? body.output_config?.effort,
+                contextTokens, efforts: CLAUDE_EFFORTS, lastModel: state.ran,
+                // Haiku takes no effort, so evidence for it has none either.
+                models: models.map((model) => ({ ...model, efforts: tierSpec(model.tier)?.effort ? CLAUDE_EFFORTS : [] })),
+                userPrompt: prompt,
                 ...(capability?.questions ? { capabilityQuestions: capability.questions } : {}),
               });
               const chosen = models.find((model) => model.id === jev?.choice);
@@ -418,16 +483,19 @@ export async function startProxy({
                   : tier === current
                     ? currentModel
                     : modelForTier(models, tier);
-              state.tier = tier;
-              state.model = model;
-              state.effort = claudeEffort(tier, jev?.effort, state.effort ?? body.output_config?.effort);
+              chosenTier = tier;
+              chosenModel = model;
+              effort = claudeEffort(tier, jev?.effort, effort ?? body.output_config?.effort);
+              // Checked here too, before a skill or agent is recorded for a request that is then held.
+              assertOffered(model);
+              tasks.assertModel({ taskKey: key, model, tier, effort: effort ?? (tierSpec(tier)?.effort ? body.output_config?.effort ?? null : null) });
               const capabilityResult = capabilities?.finalize(capability, { jev, taskId: tasks.taskIdFor(key), taskType: jev?.taskContext?.taskType ?? null,
-                model, effort: state.effort, modelReason: reason }) ?? { notice: "" };
+                model, effort, modelReason: reason }) ?? { notice: "" };
               state.capabilityNotice = capabilityResult.notice;
               fresh = {
                 prompt,
                 model,
-                effort: state.effort,
+                effort,
                 effortMode: "auto",
                 effortConfidence: jev?.effortConfidence ?? null,
                 confidence: jev?.confidence ?? null,
@@ -446,8 +514,9 @@ export async function startProxy({
             }
             // The sentinel is not a real model, so every routed request must be rewritten,
             // including follow-ups that reuse the tier chosen for the turn.
-            const tier = state.tier ?? current;
-            const model = state.model ?? idOf(tier);
+            const tier = chosenTier ?? current;
+            const model = chosenModel ?? modelForTier(models, tier);
+            assertOffered(model);
             debug(`${key} rewrite ${body.model} -> ${model}`);
             if (capabilities) {
               capabilities.observe(body, key);
@@ -455,12 +524,15 @@ export async function startProxy({
               if (injected) debug(`${key} capability injection on ${injected} message(s)`);
             }
             applyTier(body, tier, model);
-            if (state.effort) {
+            if (effort) {
               body.output_config ??= {};
-              body.output_config.effort = state.effort;
+              body.output_config.effort = effort;
             }
-            tasks.assertModel({ taskKey: key, model, effort: state.effort });
-            if (fresh) state.notice = routingNotice({ model, effort: state.effort, confidence: fresh.confidence, reason: fresh.reason, capabilities: state.capabilityNotice, checkpoint: fresh.checkpoint });
+            // The effort that goes out, which is the client's own when no effort was chosen for this conversation.
+            tasks.assertModel({ taskKey: key, model, tier, effort: body.output_config?.effort ?? null });
+            Object.assign(state, { tier, model, effort, ran: model });
+            if (fresh) state.decision = fresh;
+            if (fresh) state.notice = routingNotice({ model, effort, confidence: fresh.confidence, reason: fresh.reason, capabilities: state.capabilityNotice, checkpoint: fresh.checkpoint });
             notice = state.notice;
             // Publish what went out. Claude Code's UI shows the row you picked, not the tier
             // it resolved to, so the status line is the only place this is visible.
@@ -504,12 +576,11 @@ export async function startProxy({
           if (isModels) {
             const chunks = [];
             up.on("data", (chunk) => chunks.push(chunk));
+            up.on("error", (err) => res.destroy(err)); // cut off part way: end the client's request too
             up.on("end", () => {
               const data = Buffer.concat(chunks);
               try {
-                for (const model of JSON.parse(data.toString()).data ?? []) {
-                  if (tierOf(model?.id)) catalog.set(model.id, model);
-                }
+                catalog.read(req.url, up.statusCode, data.toString());
               } catch (err) {
                 debug(`could not read Claude model catalog: ${err.message}`);
               }

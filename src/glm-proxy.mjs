@@ -145,15 +145,16 @@ export async function startGlmProxy({
     const currentModel = previous?.model ?? candidates.find((model) => model.tier === "opus")?.id ?? candidates[0].id;
     const current = glmTierOf(currentModel);
     const contextTokens = Math.round(JSON.stringify(body.messages ?? []).length / 4);
+    const thinking = body.thinking?.type !== "disabled"; // without it no effort is sent, so none is chosen
     const jev = await tasks.route({
       taskKey: key,
-      taskHistory: body.messages.filter(m => m.role === "user").map(m => typeof m.content === "string" ? m.content : "").filter(Boolean),
+      taskHistory: body.messages.filter(m => m.role === "user").map(m => textOf(m.content).trim()).filter(Boolean),
       prompt,
       current: currentModel,
       currentEffort: previous?.effort ?? null,
       contextTokens,
       models: candidates,
-      efforts: GLM_EFFORTS,
+      efforts: thinking ? GLM_EFFORTS : [],
     });
     const chosen = candidates.find((model) => model.id === jev?.choice);
     const decision = decide({
@@ -168,13 +169,15 @@ export async function startGlmProxy({
       : decision.tier === current
         ? currentModel
         : candidates.find((candidate) => candidate.tier === decision.tier)?.id ?? currentModel;
-    const effort = GLM_EFFORTS.includes(jev?.effort) ? jev.effort : previous?.effort ?? null;
+    const effort = !thinking ? previous?.effort ?? null : GLM_EFFORTS.includes(jev?.effort) ? jev.effort : previous?.effort ?? null;
+    // Before anything is saved: a held model must not become the one the next turn starts from.
+    tasks.assertModel({ taskKey: key, model, tier: glmTierOf(model), effort: thinking ? effort ?? body.reasoning_effort ?? null : null });
     states.set(key, { model, effort });
     const routing = {
       prompt,
       tier: glmTierOf(model),
       model,
-      effort,
+      effort: thinking ? effort : null,
       effortMode: "auto",
       confidence: jev?.confidence ?? null,
       effortConfidence: jev?.effortConfidence ?? null,
@@ -221,8 +224,9 @@ export async function startGlmProxy({
           // has never routed keeps whatever the CLI asked for.
           const state = states.get(key);
           if (state?.model) body.model = state.model;
-          if (state?.effort && body.thinking?.type !== "disabled") body.reasoning_effort = state.effort;
-          tasks.assertModel({ taskKey: key, model: body.model, effort: body.reasoning_effort });
+          if (body.thinking?.type === "disabled") delete body.reasoning_effort; // thinking off: no effort, whatever the client sent
+          else if (state?.effort) body.reasoning_effort = state.effort;
+          tasks.assertModel({ taskKey: key, model: body.model, tier: glmTierOf(body.model), effort: body.reasoning_effort ?? null });
           out = Buffer.from(JSON.stringify(body));
         } catch (err) {
           if (sendRoutingHold(res, err)) return;

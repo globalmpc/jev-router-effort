@@ -9,15 +9,30 @@ const KOREAN_NEGATION = new RegExp(`(?:${KOREAN_ACTIONS}|\uACE0\uCE58|\uC9C0\uC6
 const KOREAN_MUTATION = new RegExp(`(?:${KOREAN_ACTIONS})${KOREAN_PARTICLE}\\s*(?:\uD574|\uD558|\uD560|\uBC0F|\uD6C4|\uBC14\uB78D\uB2C8\uB2E4|\uC694\uCCAD|\uBD80\uD0C1|\uC9C4\uD589|\uC218\uD589|\uC644\uB8CC)|(?:${KOREAN_ACTIONS})\\s*[.!?。]?\\s*$|\uACE0\uCCD0|\uACE0\uCE58(?:\uACE0|\uBA74|\uC790|\uB77C|\uC138\uC694)|\uC9C0\uC6CC|\uC9C0\uC6B0(?:\uACE0|\uBA74|\uC790|\uC138\uC694)|\uC9C0\uC6B8|\uB9CC\uB4E4\uC5B4`);
 const activeKorean = text => text.replace(KOREAN_NEGATION, '');
 
+const CHANGE_VERBS = 'implement|build|develop|fix|refactor|restore|deploy|create|add|edit|modify|write|delete|remove|commit|push|update|patch|change|rename';
+// A refusal covers the rest of its clause ("do not edit files or commit"), up to a contrast, a new sentence or a new list item.
+const REFUSED_CHANGE = new RegExp(`\\b(?:do not|don['\u2019]?t|must not|never|not to|without)\\s{1,20}(?:${CHANGE_VERBS})(?:ing)?\\b` +
+  `(?:(?!\\b(?:but|instead|then|just|only)\\b|\\n[ \\t]*(?:\\n|[-*+\u2022]|\\d+[.)]))[^.!?;])*|\\b(?:${CHANGE_VERBS})\\s{1,20}nothing\\b`, 'gi');
+
 /** Prefer abstention for mixed edit/review requests; this identifies authority, not quality. */
 export function isEvaluationRequest(text = '') {
   if (!/\uD3C9\uAC00|\uAC80\uD1A0|\uCC44\uC810|\uB9AC\uBDF0|\b(?:evaluat(?:e|ion|ing)|review(?:er|ing)?|qa|grade|grading)\b/i.test(text)) return false;
   const active = activeKorean(text)
-    .replace(/\b(?:do not|don't|without)\s+(?:edit|modify|fix|write|change)(?:ing)?\b/gi, '')
+    .replace(REFUSED_CHANGE, '')
     .replace(/\b(?:the|this|that|existing|completed|proposed)\s+(?:fix|patch|build|change|update)\b/gi, 'artifact');
   return !KOREAN_MUTATION.test(active)
     && !/\b(?:implement|build|develop|fix|refactor|restore|deploy|create|add|edit|modify|write|delete|remove|commit|push|update|patch|change|rename)\b/i.test(active);
 }
+
+const REQUESTED_CHANGE = new RegExp(`(?:^|[,:;]|\\b(?:please|now|then|and|also|just|(?:can|could|would|will)[ \\t]+you|let's|ahead)\\b)[ \\t]{0,4}(?:${CHANGE_VERBS})\\b` +
+  '(?![ \\t]{1,4}(?:fail\\w*|is|was|are|were|has|still|broke|errors?|pass\\w*)\\b)', 'i');
+// "Did you fix the bug?", "So has it been deployed and did you push?": a question about what happened, not a request.
+const ASKS_ABOUT = /^\W*(?:(?:so|and|but|ok|okay|well|also|then|wait)\W+)*(?:did|have|has|had|was|were|is|are|does|do\s+(?:you|we|i|they))(?:n['\u2019]?t)?\b/i;
+/** Whether the text asks for a change, rather than speaking of one ("the build failed", "explain how you fix it"). */
+export const requestsChange = (text = '') => KOREAN_MUTATION.test(activeKorean(text)) || text.replace(REFUSED_CHANGE, '').split(/[.!?\n]/).some(sentence => {
+  const at = sentence.trim().search(REQUESTED_CHANGE);
+  return at >= 0 && !ASKS_ABOUT.test(sentence) && !/\b(?:explain|describe|how|why|what|whether|if)\b/i.test(sentence.trim().slice(0, at));
+});
 
 /** Conservative task signals, not a model-quality judgement. Length is never a signal. */
 export function taskProfile(text = '') {

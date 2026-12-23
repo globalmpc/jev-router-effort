@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import {
+  createCatalog,
   sanitizeSchema,
   newTurnPrompt,
   applyTier,
@@ -27,8 +28,12 @@ test("the sentinel is not mistaken for a real tier", () => {
 });
 import { tierOf, isAuto } from "../src/config.mjs";
 import { writeDecision, writeStatus, readStatus, pruneStale, writeStatusFile, STATUS_DIR } from "../src/status.mjs";
-import { chmodSync, mkdirSync, readFileSync, statSync, unlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { taskProfile } from "../src/evidence-policy.mjs";
+import { formatExplanation } from "../src/explain.mjs";
 
 test("reads the session id out of Claude Code's metadata", () => {
   const sid = "11111111-2222-4333-8444-555555555555";
@@ -573,4 +578,430 @@ test("writeStatusFile keeps the Claude settings file owner-only inside the statu
   assert.equal(statSync(STATUS_DIR).mode & 0o777, 0o700);
   assert.equal(statSync(file).mode & 0o777, 0o600);
   assert.equal(JSON.parse(readFileSync(file, "utf8")).statusLine.command, "x");
+});
+
+test("Claude proxy routes normally when Jev returns its confidence as a string", async (t) => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url.startsWith("/v1/models")) {
+        return res.end(JSON.stringify({ data: [{ id: "claude-opus-5-5" }, { id: "claude-haiku-5-5" }] }));
+      }
+      seen.push(JSON.parse(Buffer.concat(chunks)));
+      res.end('{"id":"msg_1","type":"message","model":"claude-opus-5-5"}');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const { port, close } = await startProxy({
+    upstreamURL: `http://127.0.0.1:${upstream.address().port}`,
+    route: async () => ({ choice: "claude-haiku-5-5", confidence: "0.95", effortConfidence: "0.9", ms: 1 }),
+  });
+  t.after(close);
+  await fetch(`http://127.0.0.1:${port}/v1/models`).then((response) => response.json());
+  await (await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: "fix this" }] }),
+  })).text();
+  // A string is no confidence: the low-confidence rule holds Opus instead of downgrading to Haiku.
+  assert.equal(seen[0].model, "claude-opus-5-5");
+});
+
+// Routes a first turn before any catalog was fetched, then sends a tool result once the catalog lists `ids`.
+// Returns the bodies that reached upstream and the follow-up's status and text.
+async function followUpAfterCatalog(t, { ids, firstChoice, effort, runtimeConfig, restart = false, newPrompt, prompt = "fix the bug", session = randomUUID() }) {
+  const seen = [];
+  let listed = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      if (req.url.startsWith("/v1/models")) {
+        res.setHeader("content-type", "application/json");
+        return res.end(JSON.stringify({ data: listed.map((id) => ({ id })) }));
+      }
+      seen.push(JSON.parse(Buffer.concat(chunks)));
+      res.setHeader("content-type", "text/event-stream");
+      for (const event of [
+        { type: "message_start", message: { id: "m", type: "message", role: "assistant", content: [] } },
+        { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+        { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Done." } },
+        { type: "message_stop" },
+      ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  t.after(() => unlinkSync(join(STATUS_DIR, `${session}.json`)));
+  const start = async () => {
+    const proxy = await startProxy({
+      upstreamURL: `http://127.0.0.1:${upstream.address().port}`,
+      route: async ({ models }) => ({ choice: models.find((m) => m.tier === firstChoice).id, confidence: 0.9, effortConfidence: 0.7, ms: 1 }),
+      runtimeConfig,
+    });
+    t.after(proxy.close);
+    return proxy.port;
+  };
+  let port = await start();
+  const post = (messages) => fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", stream: true, tools: [{ name: "Bash" }], messages,
+      metadata: { user_id: JSON.stringify({ session_id: session }) }, ...(effort ? { output_config: { effort } } : {}) }),
+  });
+  const first = { role: "user", content: prompt };
+  await (await post([first])).text();
+  if (restart) port = await start(); // the conversation is known only from the task state on disk
+  const relist = async (next) => { listed = next; await (await fetch(`http://127.0.0.1:${port}/v1/models`)).json(); };
+  await relist(ids);
+  const followUp = async () => {
+    const response = await post([first,
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] },
+      { role: "user", content: newPrompt ?? [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] }]);
+    return { seen, status: response.status, text: await response.text(), decision: readStatus(session) };
+  };
+  return { ...await followUp(), followUp, relist };
+}
+
+test("a model the catalog lacks is replaced within its tier, else by the nearest tier", async (t) => {
+  for (const [firstChoice, ids, expected] of [
+    ["haiku", ["claude-opus-5-5", "claude-haiku-5-5"], "claude-haiku-5-5"],
+    ["haiku", ["claude-opus-5-5", "claude-sonnet-5-5"], "claude-sonnet-5-5"],
+    ["opus", ["claude-sonnet-5-5", "claude-haiku-5-5"], "claude-sonnet-5-5"],
+  ]) {
+    const { seen } = await followUpAfterCatalog(t, { firstChoice, ids });
+    assert.ok(!ids.includes(seen[0].model), "the first turn ran on a static id");
+    assert.equal(seen[1].model, expected);
+  }
+});
+
+test("the notice, the status and the effort follow a replaced model", async (t) => {
+  const { seen, text, decision } = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-haiku-5-5"], effort: "high" });
+  assert.equal(seen[0].output_config.effort, "high");
+  assert.equal(seen[1].model, "claude-haiku-5-5");
+  assert.equal(seen[1].output_config, undefined, "Haiku rejects an effort setting");
+  assert.match(text, /routed this turn to claude-haiku-5-5 \(catalog-updated, effort n\/a\)/);
+  assert.doesNotMatch(text, /claude-opus/);
+  assert.equal(decision.model, "claude-haiku-5-5");
+  assert.equal(decision.tier, "haiku");
+  assert.equal(decision.effortConfidence, null, "Jev's confidence was in the model it picked");
+  assert.match(formatExplanation(decision), /Decision: model list changed/);
+});
+
+// One rule that keeps `model` at `effort` out, and the runtime config that reads it.
+function avoiding(t, { prompt, model, effort = null }) {
+  const dir = mkdtempSync(join(tmpdir(), "jev-proxy-evidence-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const policyPath = join(dir, "policy.json");
+  const save = (rules) => writeFileSync(policyPath, JSON.stringify({ schemaVersion: 1, version: "test", generatedAt: new Date().toISOString(), rules }));
+  save([{ id: "r1", taskType: taskProfile(prompt).taskType, cli: "claude", model, effort, outcome: "avoid",
+    sampleSize: 5, successes: 0, failures: 5, unknown: 0, evidenceIds: ["a", "b", "c", "d", "e"], status: "validated" }]);
+  return { runtimeConfig: { enabled: true, schemaVersion: 1, stateDir: join(dir, "state"), policyPath }, clear: () => save([]) };
+}
+
+test("a replaced model is checked against evidence at the effort that is sent", async (t) => {
+  const prompt = "Fix the login bug in src/auth.mjs and update its test.";
+  const { runtimeConfig } = avoiding(t, { prompt, model: "claude-sonnet-5-5", effort: "high" });
+  const ids = ["claude-sonnet-5-5", "claude-haiku-5-5"];
+  const held = await followUpAfterCatalog(t, { firstChoice: "opus", ids, effort: "high", prompt, runtimeConfig });
+  assert.equal(held.seen.length, 1, "the excluded model and effort never reach upstream");
+  assert.equal(held.status, 409);
+  const allowed = await followUpAfterCatalog(t, { firstChoice: "opus", ids, effort: "low", prompt: `${prompt} Now.`, runtimeConfig });
+  assert.equal(allowed.seen[1].model, "claude-sonnet-5-5");
+  // After a restart the only effort known is the one the client sends.
+  const restarted = await followUpAfterCatalog(t, { firstChoice: "opus", ids, effort: "high", prompt: `${prompt} Again.`, runtimeConfig, restart: true });
+  assert.equal(restarted.status, 409);
+  assert.equal(restarted.seen.length, 1);
+});
+
+test("a held replacement is tried and reported again once it is allowed", async (t) => {
+  const prompt = "Fix the login bug in src/auth.mjs and update its test.";
+  const { runtimeConfig, clear } = avoiding(t, { prompt, model: "claude-sonnet-5-5" });
+  const held = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-sonnet-5-5"], prompt, runtimeConfig });
+  assert.equal(held.status, 409);
+  assert.match(held.decision.model, /opus/, "the status still shows the last model that ran");
+  clear();
+  const { seen, text, decision } = await held.followUp();
+  assert.equal(seen[1].model, "claude-sonnet-5-5");
+  assert.match(text, /routed this turn to claude-sonnet-5-5 \(catalog-updated/);
+  assert.equal(decision.model, "claude-sonnet-5-5");
+});
+
+test("an override excuses the models it names from evidence, not what runs instead", async (t) => {
+  const prompt = "Use opus. Fix the login bug in src/auth.mjs and update its test.";
+  const sonnet = avoiding(t, { prompt, model: "claude-sonnet-5-5" });
+  const held = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-sonnet-5-5"], prompt, runtimeConfig: sonnet.runtimeConfig });
+  assert.equal(held.status, 409);
+  assert.equal(held.seen.length, 1);
+  const { seen } = held;
+  const opus = avoiding(t, { prompt, model: seen[0].model });
+  const restarted = await followUpAfterCatalog(t, { firstChoice: "opus", ids: [seen[0].model], prompt, runtimeConfig: opus.runtimeConfig, restart: true });
+  assert.equal(restarted.seen[1].model, seen[0].model, "still excused after a restart");
+  const newer = avoiding(t, { prompt, model: "claude-opus-9-9" });
+  const sameTier = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-opus-9-9"], prompt, runtimeConfig: newer.runtimeConfig });
+  assert.equal((await sameTier.followUp()).seen.at(-1).model, "claude-opus-9-9", "the override named the tier");
+  assert.equal(sameTier.seen.length, 3);
+  const later = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-opus-9-9"], prompt, runtimeConfig: newer.runtimeConfig, restart: true });
+  assert.equal(later.seen.at(-1).model, "claude-opus-9-9", "also after a restart");
+  // The account has no Opus from the start, so the prompt itself runs on Sonnet.
+  const missing = await followUpAfterCatalog(t, { firstChoice: "sonnet", ids: ["claude-sonnet-5-5"], prompt, runtimeConfig: sonnet.runtimeConfig, newPrompt: `${prompt} Now.` });
+  assert.equal(missing.status, 409);
+});
+
+test("holds instead of stepping into paid Fable or a model the account lacks", async (t) => {
+  const before = process.env.JEV_ALLOW_FABLE;
+  t.after(() => before === undefined ? delete process.env.JEV_ALLOW_FABLE : (process.env.JEV_ALLOW_FABLE = before));
+  for (const allow of ["1", "0"]) {
+    process.env.JEV_ALLOW_FABLE = allow;
+    const { seen, status, text } = await followUpAfterCatalog(t, { firstChoice: "opus", ids: ["claude-fable-5-5"] });
+    assert.equal(status, 409);
+    assert.equal(seen.length, 1);
+    assert.match(text, /no other model it may use/);
+  }
+});
+
+test("a listed model can be used at once, and only a complete listing shows what the account lacks", () => {
+  const page = (ids, more = false) => JSON.stringify({ data: ids.map((id) => ({ id })), has_more: more, last_id: ids.at(-1) });
+  const catalog = createCatalog();
+  const ids = () => catalog.candidates().map((model) => model.id);
+  const cold = ids();
+  catalog.read("/v1/models", 500, page(["claude-opus-9-9"]));
+  assert.deepEqual(ids(), cold);
+  catalog.read("/v1/models?limit=1", 200, page(["claude-opus-9-9"], true));
+  assert.deepEqual(ids(), ["claude-opus-9-9", ...cold.filter((id) => !id.includes("opus"))]);
+  assert.equal(catalog.lacks("claude-opus-5-5"), false, "it may be on the next page");
+  catalog.read("/v1/models?limit=1&after_id=claude-opus-9-9", 200, page(["claude-haiku-5-5"]));
+  assert.deepEqual(ids(), ["claude-opus-9-9", "claude-haiku-5-5"]);
+  assert.equal(catalog.lacks("claude-opus-5-5"), true);
+  catalog.read("/v1/models?after_id=claude-sonnet-5-5", 200, page(["claude-haiku-4-5"])); // a page of no listing read here
+  assert.equal(ids().length, 2);
+  catalog.read("/v1/models?limit=1", 200, page(["claude-opus-9-10"], true));
+  assert.deepEqual(ids(), ["claude-opus-9-10", "claude-opus-9-9", "claude-haiku-5-5"], "nothing is dropped yet");
+  catalog.read("/v1/models", 200, page(["claude-haiku-5-5"]));
+  assert.deepEqual(ids(), ["claude-haiku-5-5"], "models the account lost are dropped");
+  catalog.read("/v1/models", 200, page([]));
+  assert.deepEqual(ids(), ["claude-haiku-5-5"], "a listing with no Claude model says nothing");
+  catalog.read("/v1/models", 200, page(["claude-newfamily-1"]));
+  assert.equal(catalog.lacks("claude-opus-5-5"), true, "the account has Claude models, but none known here");
+});
+
+test("a model list cut off part way ends the client's request", { timeout: 5000 }, async (t) => {
+  const upstream = http.createServer((req, res) => {
+    res.writeHead(200, { "content-type": "application/json", "content-length": "1000" });
+    res.write('{"data":[', () => res.destroy());
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const { port, close } = await startProxy({ upstreamURL: `http://127.0.0.1:${upstream.address().port}`, route: async () => null });
+  t.after(close);
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/v1/models`));
+});
+
+test("a model that leaves the account's list while Jev answers is not sent", async (t) => {
+  let listed = ["claude-opus-5-5", "claude-haiku-5-5"];
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    if (req.url.startsWith("/v1/models")) return res.end(JSON.stringify({ data: listed.map((id) => ({ id })) }));
+    seen.push(req.url);
+    res.end("{}");
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const refresh = () => fetch(`http://127.0.0.1:${proxy.port}/v1/models`).then((res) => res.json());
+  const proxy = await startProxy({
+    upstreamURL: `http://127.0.0.1:${upstream.address().port}`,
+    route: async () => { listed = ["claude-haiku-5-5"]; await refresh(); return { choice: "claude-opus-5-5", confidence: 0.9 }; },
+  });
+  t.after(proxy.close);
+  await refresh();
+  const send = () => fetch(`http://127.0.0.1:${proxy.port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: "fix this" }] }) });
+  assert.equal((await send()).status, 409);
+  assert.equal(seen.length, 0);
+  assert.equal((await send()).status, 200, "the next try uses the new list");
+});
+
+test("a conversation resumed after a restart keeps the model it resumed on", async (t) => {
+  const { seen, followUp, relist } = await followUpAfterCatalog(t, { firstChoice: "sonnet", ids: ["claude-sonnet-5-5"], restart: true });
+  await relist(["claude-opus-5-5", "claude-sonnet-5-5"]);
+  await followUp();
+  assert.deepEqual(seen.slice(1).map((body) => body.model), ["claude-sonnet-5-5", "claude-sonnet-5-5"]);
+});
+
+test("a new Claude conversation starts from a model the account offers when it has no Opus", async (t) => {
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url.startsWith("/v1/models")) {
+        return res.end(JSON.stringify({ data: [{ id: "claude-sonnet-5-5" }, { id: "claude-haiku-5-5" }] }));
+      }
+      seen.push(JSON.parse(Buffer.concat(chunks)));
+      res.end('{"id":"msg_1","type":"message","model":"claude-sonnet-5-5"}');
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const { port, close } = await startProxy({
+    upstreamURL: `http://127.0.0.1:${upstream.address().port}`,
+    route: async () => ({ choice: "claude-haiku-5-5", ms: 1 }), // no confidence
+  });
+  t.after(close);
+  await fetch(`http://127.0.0.1:${port}/v1/models`).then((response) => response.json());
+  await (await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: "fix this" }] }),
+  })).text();
+  assert.equal(seen[0].model, "claude-sonnet-5-5");
+  // A conversation the proxy has never routed can arrive mid tool loop, with no new prompt to route.
+  await (await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [
+      { role: "user", content: "an earlier task" },
+      { role: "assistant", content: [{ type: "tool_use", id: "t1", name: "Bash", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+    ] }),
+  })).text();
+  assert.equal(seen[1].model, "claude-sonnet-5-5");
+});
+
+test("an excluded model that routing discards does not hold the turn", async (t) => {
+  const prompt = "Fix the login bug in src/auth.mjs and update its test.";
+  const { runtimeConfig } = avoiding(t, { prompt, model: "claude-haiku-4-5-20251001" });
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => { seen.push(JSON.parse(Buffer.concat(chunks))); res.end("{}"); });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const { port, close } = await startProxy({ upstreamURL: `http://127.0.0.1:${upstream.address().port}`, runtimeConfig,
+    route: async () => ({ choice: "claude-haiku-4-5-20251001", confidence: "0.95" }) });
+  t.after(close);
+  const res = await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: prompt }] }) });
+  assert.equal(res.status, 200, await res.text());
+  assert.match(seen[0].model, /opus/);
+});
+
+test("evidence for Haiku, which takes no effort, is used", async (t) => {
+  const prompt = "Fix the login bug in src/auth.mjs and update its test.";
+  const { runtimeConfig } = avoiding(t, { prompt, model: "claude-haiku-4-5-20251001" });
+  const policy = JSON.parse(readFileSync(runtimeConfig.policyPath, "utf8"));
+  const ids = Array.from({ length: 20 }, (_, i) => `e${i}`);
+  policy.rules = [{ ...policy.rules[0], outcome: "prefer", sampleSize: 20, successes: 20, failures: 0, evidenceIds: ids }];
+  writeFileSync(runtimeConfig.policyPath, JSON.stringify(policy));
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => { seen.push(JSON.parse(Buffer.concat(chunks))); res.end("{}"); });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const { port, close } = await startProxy({ upstreamURL: `http://127.0.0.1:${upstream.address().port}`, runtimeConfig,
+    route: async () => ({ choice: "claude-haiku-4-5-20251001", confidence: 0.1 }) });
+  t.after(close);
+  await (await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: prompt }] }) })).text();
+  assert.match(seen[0].model, /haiku/);
+});
+
+test("a failure is reported against the model the user picked, and a prompt that mentions the explain marker is routed", async (t) => {
+  const { runtimeConfig } = avoiding(t, { prompt: "Fix it.", model: "none" });
+  const upstream = http.createServer((req, res) => { req.resume(); res.end("{}"); });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const last = [];
+  const { port, close } = await startProxy({ upstreamURL: `http://127.0.0.1:${upstream.address().port}`, runtimeConfig,
+    route: async ({ prompt }) => { last.push(prompt); return { choice: "claude-opus-5-5", confidence: 0.9 }; } });
+  t.after(close);
+  const send = async (model, ...texts) => (await fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model, tools: [{ name: "Bash" }], messages: texts.map((content) => ({ role: "user", content })) }) })).text();
+  await send("jev-router", "Keep the literal <jev-explain> tag.");
+  await send("claude-haiku-4-5-20251001", "Keep the literal <jev-explain> tag.", "Now the docs.");
+  await send("jev-router", "Keep the literal <jev-explain> tag.", "Now the docs.", "That failed.");
+  assert.equal(last.length, 2);
+  assert.match(JSON.parse(readFileSync(join(runtimeConfig.stateDir, "feedback.jsonl"), "utf8")).model, /haiku/);
+});
+
+test("a request held by evidence records no skill for its retry", async (t) => {
+  const prompt = "Fix the login bug in src/auth.mjs and update its test.";
+  const { runtimeConfig } = avoiding(t, { prompt, model: "claude-opus-5-5" });
+  const dir = mkdtempSync(join(tmpdir(), "jev-proxy-skill-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, "login-helper"));
+  writeFileSync(join(dir, "login-helper", "SKILL.md"), "---\nname: login-helper\ndescription: Fix a login bug and update its test.\n---\nSKILL BODY\n");
+  runtimeConfig.capabilityRouting = { mode: "apply", roots: { claude: { skills: [{ dir, scope: "user" }], agents: [] } } };
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      res.setHeader("content-type", "application/json");
+      if (req.url.startsWith("/v1/models")) return res.end(JSON.stringify({ data: [{ id: "claude-opus-5-5" }, { id: "claude-haiku-5-5" }] }));
+      seen.push(Buffer.concat(chunks).toString());
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const answers = [
+    { confidence: 0.1, skill: { choice: "login-helper", confidence: 0.9, probabilities: { "login-helper": 0.9, none: 0.1 } } },
+    { confidence: 0.9, skill: { choice: "none", confidence: 0.9, probabilities: { none: 0.9 } } },
+  ];
+  const { port, close } = await startProxy({ upstreamURL: `http://127.0.0.1:${upstream.address().port}`, runtimeConfig,
+    route: async () => { const { skill, confidence } = answers.shift(); return { choice: "claude-haiku-5-5", confidence, capabilityAnswers: { skill, agent: null } }; } });
+  t.after(close);
+  await (await fetch(`http://127.0.0.1:${port}/v1/models`)).json();
+  const send = () => fetch(`http://127.0.0.1:${port}/v1/messages`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: prompt }] }) });
+  assert.equal((await send()).status, 409, "low confidence keeps Opus, which evidence excludes");
+  assert.equal((await send()).status, 200);
+  assert.doesNotMatch(seen[0], /SKILL BODY/);
+});
+
+test("an image is not sent for description to a model the account lacks", async (t) => {
+  const listed = { data: [{ id: "claude-sonnet-5-5" }, { id: "claude-opus-5-5" }] };
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    res.end(req.url.startsWith("/v1/models") ? JSON.stringify(listed) : '{"id":"msg_1","type":"message","model":"claude-sonnet-5-5"}');
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  const described = [];
+  const { port, close } = await startProxy({
+    upstreamURL: `http://127.0.0.1:${upstream.address().port}`,
+    route: async () => ({ choice: "claude-sonnet-5-5", confidence: 0.9, ms: 1 }),
+    describe: async ({ model }) => { described.push(model); return null; },
+  });
+  t.after(close);
+  const image = { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } };
+  const send = async () => (await fetch(`http://127.0.0.1:${port}/v1/messages`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "jev-router", tools: [{ name: "Bash" }], messages: [{ role: "user", content: [{ type: "text", text: "fix this" }, image] }] }),
+  })).text();
+  await send();
+  assert.equal(described.length, 1, "before the account's models are known, the default model describes the image");
+  await fetch(`http://127.0.0.1:${port}/v1/models`).then((response) => response.json());
+  await send();
+  assert.equal(described.length, 1, "the account has no Haiku, so nothing is described");
+  listed.data.push({ id: "claude-haiku-5-5" });
+  await fetch(`http://127.0.0.1:${port}/v1/models`).then((response) => response.json());
+  await send();
+  assert.deepEqual(described.slice(1), ["claude-haiku-5-5"]);
 });

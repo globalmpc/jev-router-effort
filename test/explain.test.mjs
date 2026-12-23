@@ -42,3 +42,10 @@ test("Claude skill pre-approves its read-only explanation command", () => {
   const skill = readFileSync(new URL("../.claude/skills/jev-explain/SKILL.md", import.meta.url), "utf8");
   assert.match(skill, /^allowed-tools: Bash\(node \*\)$/m);
 });
+
+test("says when a pick is only the nearest tier the account has", () => {
+  for (const reason of ["low-confidence-capped+unavailable", "override+unavailable/no-change"]) {
+    assert.match(formatExplanation({ tier: "opus", reason }), /Decision: nearest runnable tier/);
+  }
+  assert.match(formatExplanation({ tier: "opus", reason: "jev-unavailable/no-change" }), /Decision: Jev unavailable; held/);
+});

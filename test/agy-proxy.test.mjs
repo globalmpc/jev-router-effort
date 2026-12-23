@@ -112,7 +112,7 @@ test("removes Jev's notes from history, keeping the model's own parts", () => {
   assert.equal(merged.request.contents[0].parts[0].text, "Hello");
 });
 
-async function fakeUpstream(t, { describeDelayMs = 0, describeText = "Image 1: Red dialog reading BUILD FAILED: missing semicolon" } = {}) {
+async function fakeUpstream(t, { describeDelayMs = 0, describeText = "Image 1: Red dialog reading BUILD FAILED: missing semicolon", catalog = CATALOG } = {}) {
   const seen = [];
   const server = http.createServer((req, res) => {
     const chunks = [];
@@ -122,7 +122,7 @@ async function fakeUpstream(t, { describeDelayMs = 0, describeText = "Image 1: R
       seen.push({ url: req.url, body, headers: req.headers });
       if (/fetchAvailableModels/.test(req.url)) {
         res.writeHead(200, { "content-type": "application/json" });
-        return void res.end(JSON.stringify(CATALOG));
+        return void res.end(JSON.stringify(catalog));
       }
       if (/:generateContent$/.test(req.url)) {
         const reply = { response: { candidates: [{ content: { role: "model", parts: [{ text: "hidden", thought: true }, { text: describeText }] } }] } };
@@ -201,6 +201,22 @@ test("fails open to AGY's default model when Jev is unavailable", async (t) => {
   assert.equal(res.status, 200);
   assert.match(res.text, /\[Jev\] unavailable; using gemini-3\.8-flash-high\./);
   assert.equal(upstream.seen.at(-1).body.model, "gemini-3.8-flash-high");
+});
+
+test("a loaded catalog with no supported model says so instead of 'not loaded yet'", async (t) => {
+  const newFamilies = {
+    models: { "gemini-4-neon-high": { displayName: "Gemini 4 Neon (High)", model: "M90" } },
+    defaultAgentModelId: "gemini-4-neon-high",
+    agentModelSorts: [{ displayName: "Recommended", groups: [{ modelIds: ["gemini-4-neon-high"] }] }],
+  };
+  const upstream = await fakeUpstream(t, { catalog: newFamilies });
+  const proxy = await startAgyProxy({ upstream: upstream.url, route: async () => ({ choice: "gemini-4-neon-high", confidence: 0.9 }) });
+  t.after(proxy.close);
+  await post(proxy.port, "/v1internal:fetchAvailableModels", {});
+  const res = await post(proxy.port, "/v1internal:streamGenerateContent?alt=sse", turn("hello"));
+  assert.equal(res.status, 503);
+  assert.match(res.text, /no supported model in this AGY account's catalog \(Jev Router routes Gemini 3\.8 Flash and Gemini 4 Argon only\)/);
+  assert.doesNotMatch(res.text, /not loaded yet/);
 });
 
 test("shows the decision before a slow upstream sends its first byte", async (t) => {
@@ -527,6 +543,34 @@ test("a slow description falls back to the file name and the turn is still route
   assert.match(res.text, /routed this turn to gemini-4-argon-low/);
   assert.deepEqual(asked, ["[image attached: shot.png, not described] why?"]);
   assert.equal(upstream.seen.at(-1).body.request.contents.at(-1).parts[1].inlineData.mimeType, "image/png");
+});
+
+test("a model withdrawn while Jev answers is held, not sent", async (t) => {
+  const served = structuredClone(CATALOG);
+  const sent = [];
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    if (!req.url.includes("fetchAvailableModels")) sent.push(req.url);
+    res.end(JSON.stringify(req.url.includes("fetchAvailableModels") ? served : {}));
+  });
+  await new Promise((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => upstream.close());
+  let port;
+  const refresh = () => post(port, "/v1internal:fetchAvailableModels", {});
+  const proxy = await startAgyProxy({ upstream: `http://127.0.0.1:${upstream.address().port}`, route: async () => {
+    delete served.models["gemini-4-argon-low"];
+    for (const sort of served.agentModelSorts) for (const group of sort.groups) group.modelIds = group.modelIds.filter((id) => id !== "gemini-4-argon-low");
+    await refresh();
+    return { choice: "gemini-4-argon-low", confidence: 0.9 };
+  } });
+  t.after(proxy.close);
+  port = proxy.port;
+  await refresh();
+  const res = await post(port, "/v1internal:streamGenerateContent?alt=sse", turn("refactor the auth module"));
+  assert.equal(res.status, 409);
+  assert.match(res.text, /no longer offers gemini-4-argon-low/);
+  assert.equal(sent.length, 0);
 });
 
 test("text-only turns make no extra upstream calls", async (t) => {

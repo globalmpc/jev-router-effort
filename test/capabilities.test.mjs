@@ -155,6 +155,10 @@ test("ambiguous and low-confidence answers fall back to no selection with a reas
   assert.equal(ambiguous.skills.selected.length, 0);
   const low = decideFor(catalog, prompt, { skill: answer("ops-report-daily", 0.4, { "ops-report-daily": 0.4, none: 0.35, "fin-asset-ledger": 0.05 }) }).decision;
   assert.equal(low.skills.reason, "low-confidence");
+  for (const confidence of [undefined, NaN, "0.9"]) {
+    const malformed = decideFor(catalog, prompt, { skill: answer("ops-report-daily", confidence, { "ops-report-daily": 0.9, none: 0.1 }) }).decision;
+    assert.equal(malformed.skills.reason, "low-confidence", String(confidence));
+  }
   const unavailable = decideFor(catalog, prompt, null).decision;
   assert.equal(unavailable.skills.reason, "jev-unavailable");
   assert.ok(unavailable.uncertainty.some((u) => u.includes("kept existing handling")));
@@ -393,4 +397,11 @@ test("Claude proxy: a resend under a new conversation key after HTTP 400 is link
   const report = routingReport({ stateDir, dataset: "regression" });
   assert.equal(report.sample.decisions, 1);
   assert.equal(report.application.model.servedObserved, 1);
+});
+
+test("a malformed probability is left out instead of breaking the choice", (t) => {
+  const { catalog } = makeTree(t);
+  const prompt = "hr-write-jd: write a JD";
+  const { decision } = decideFor(catalog, prompt, { skill: answer("hr-write-jd", 0.86, { "hr-write-jd": 0.86, none: null, other: "0.9", more: 7 }) });
+  assert.deepEqual(decision.skill?.probabilities ?? decision.skills?.probabilities, { "hr-write-jd": 0.86 });
 });

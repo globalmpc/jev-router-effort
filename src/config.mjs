@@ -66,6 +66,19 @@ export const THRESHOLDS = {
   jevMaxRetries: 1,
 };
 
+/** A Jev confidence is a number from 0 to 1. Anything else (missing, NaN, a string) counts as no confidence. */
+export const validConfidence = (value) => (typeof value === "number" && value >= 0 && value <= 1 ? value : null);
+
+/**
+ * Jev's answer with a malformed model or effort confidence cleared, so every caller can compare and format it, and
+ * without `evidence`: only the task runtime may mark a choice as validated.
+ */
+export const withValidConfidence = (answer) => {
+  if (!answer) return answer;
+  const { evidence, ...rest } = answer;
+  return { ...rest, confidence: validConfidence(rest.confidence), effortConfidence: validConfidence(rest.effortConfidence) };
+};
+
 export const CONTEXT_WINDOW_TOKENS = 200000;
 
 const COMPLEXITY_SCALE = [
@@ -83,19 +96,40 @@ const COMPLEXITY_SCALE = [
 
 export const COMPLEXITY_MAX_SCORE = COMPLEXITY_SCALE.length - 1;
 
-/** Phrases that mean "the human already decided", checked against the raw prompt. */
-export const OVERRIDE_PATTERNS = TIERS.map((t) => ({
-  tier: t.name,
-  re: new RegExp(
-    `\\b(?:use|switch to|with|on)\\s+(?:${{
-      haiku: "haiku|fast|luna",
-      sonnet: "sonnet|balanced|terra",
-      opus: "opus|strong|sol",
-      fable: "fable|long|astra",
-    }[t.name]})\\b`,
-    "i",
-  ),
-}));
+// Everyday words. Naming one with a verb is enough to refuse it or to keep the turn local (ALIAS_END, `mention`).
+const PHRASE_END = "$|(?!\\.[a-z])[^\\w\\s,-]|(?:model|tier)\\b";
+const NEXT_CLAUSE = ",\\s*(?:but|and|then|please|not|no)\\b";
+export const ALIAS_END = `(?=\\s*(?:${PHRASE_END}|${NEXT_CLAUSE}|(?:mode|for|on|to|but|here|now|please|instead|again|then)\\b))`;
+const mention = (word) => `(?:(?:use|switch to)\\s+${word}${ALIAS_END}|(?:with|on)\\s+${word}(?=\\s*(?:${PHRASE_END})))`;
+// Asking for one is stricter: nothing else may follow in the clause but "model", "tier", "mode" or words about this turn
+// (THIS_TURN). "use strong", "use strong for this one", not "use strong for emphasis" or "use fast on mobile".
+const THIS_TURN = "(?:please|instead|again|now|here|for\\s+now|(?:for|on)\\s+(?:this|that|it)(?:\\s+(?:one|task|turn))?)\\b";
+const CLAUSE_END = `(?:\\s+${THIS_TURN}){0,2}\\s*(?:$|(?!\\.[a-z])[^\\w\\s,-]|${NEXT_CLAUSE}|(?:but|then)\\b)`;
+// After "model" or "tier" a noun may still follow ("use strong model names"), so only the end of the clause or what the model is for.
+const AFTER_MODEL = `(?=\\s*(?:for|on|to|and)\\b|${CLAUSE_END})`;
+const request = (word) => `(?:(?:use|switch to)\\s+${word}(?:(?=${CLAUSE_END})|\\s+(?:model|tier|mode)\\b${AFTER_MODEL})|(?:with|on)\\s+${word}(?:\\s+(?:model|tier)\\b)?(?=\\s*(?:$|(?!\\.[a-z])[^\\w\\s,-])))`;
+// "long" is also a type ("use long for ids") and its tier bills extra usage, so it is asked for only as "long model" or
+// "long tier".
+const LONG_REQUEST = `(?:use|switch to)\\s+long\\s+(?:model|tier)\\b${AFTER_MODEL}`;
+
+/** The marker the jev-explain skill puts on a line of its own. A prompt that only mentions it is routed as usual. */
+export const EXPLAIN_REQUEST = /^[ \t]*<jev-explain>[ \t]*\r?$/m;
+
+/**
+ * Per tier: `re` matches a request for it ("the human already decided") and `mention` matches it named with a verb.
+ * Both are applied to one instruction at a time, after quotes and code are blanked (detectOverride in policy.mjs).
+ */
+export const OVERRIDE_PATTERNS = TIERS.map((t) => {
+  const [names, word] = {
+    haiku: ["haiku|luna", "fast"],
+    sonnet: ["sonnet|terra", "balanced"],
+    opus: ["opus|sol", "strong"],
+    fable: ["fable|astra", "long"],
+  }[t.name];
+  const named = `(?:use|switch to|with|on)\\s+(?:${names})\\b(?!\\.[a-z]|[/\\\\]|-[\\w-]*\\.[a-z])`; // not opus.md, opus/src or opus-router.mjs
+  const pattern = (alias) => new RegExp(`\\b(?:${named}|${alias})`, "i");
+  return { tier: t.name, re: pattern(word === "long" ? LONG_REQUEST : request(word)), mention: pattern(mention(word)) };
+});
 
 export const QUESTIONS = {
   task_complexity: score(

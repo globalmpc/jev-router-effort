@@ -7,6 +7,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "n
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { choice } from "@typesafe-ai/sdk";
+import { validConfidence } from "./config.mjs";
 
 export const CAPABILITY_POLICY_VERSION = "capability-v1";
 export const CAPABILITY_MODES = ["off", "log", "recommend", "apply"];
@@ -275,14 +276,16 @@ const pick = (c) => ({ id: c.id, name: c.name, path: c.path, hash: c.hash, scope
 function judge(answer, shortlisted, kind) {
   if (!shortlisted.length) return { selected: [], needed: false, reason: "no-candidate", confidence: null };
   if (!answer?.choice) return { selected: [], needed: null, reason: "jev-unavailable", confidence: null };
-  const probs = Object.entries(answer.probabilities ?? {}).filter(([k]) => k !== "none").sort((a, b) => b[1] - a[1]);
-  const top = { choice: answer.choice, confidence: answer.confidence ?? null, probabilities: Object.fromEntries(Object.entries(answer.probabilities ?? {}).map(([k, v]) => [k, Number(v.toFixed?.(4) ?? v)])) };
+  // Jev's answer is external input: a probability that is no number between 0 and 1 is left out.
+  const valid = Object.entries(answer.probabilities ?? {}).filter(([, v]) => validConfidence(v) !== null);
+  const probs = valid.filter(([k]) => k !== "none").sort((a, b) => b[1] - a[1]);
+  const top = { choice: answer.choice, confidence: validConfidence(answer.confidence), probabilities: Object.fromEntries(valid.map(([k, v]) => [k, Number(v.toFixed(4))])) };
   if (answer.choice === "none") return { selected: [], needed: false, reason: "jev-none", ...top };
   const [first, second] = probs;
   if (second && second[1] >= CAPABILITY_THRESHOLDS.ambiguousSecond && first[1] - second[1] < CAPABILITY_THRESHOLDS.ambiguousGap) {
     return { selected: [], needed: true, reason: "ambiguous", needsConfirmation: true, alternatives: [first[0], second[0]], ...top };
   }
-  if ((answer.confidence ?? 0) < CAPABILITY_THRESHOLDS.selectMin) return { selected: [], needed: null, reason: "low-confidence", ...top };
+  if ((validConfidence(answer.confidence) ?? 0) < CAPABILITY_THRESHOLDS.selectMin) return { selected: [], needed: null, reason: "low-confidence", ...top };
   const found = shortlisted.find((s) => s.candidate.name === answer.choice)?.candidate;
   if (!found) return { selected: [], needed: null, reason: "jev-unknown-choice", ...top };
   return { selected: [{ ...pick(found), source: "jev" }], needed: true, reason: "jev", ...top };
